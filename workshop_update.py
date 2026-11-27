@@ -25,10 +25,13 @@ MANIFEST = "workshop-update.json"
 STATE = ".workshop-release.json"
 WEBAPP = "hermes-runtime/source/apps/desktop/dist-webapp/"
 USAGE_GUIDE = "使用说明.html"
+WINDOWS_STARTER = "Start Agent.exe"
 UPDATER_SCRIPT = "scripts/workshop_update.py"
-# The release builder fills this comment inside the already-allowed launcher member.
+# The release builder stores these payloads inside the existing launcher member.
 GUIDE_DATA_PREFIX = b"\n# WORKSHOP_GUIDE_DATA:"
+STARTER_DATA_PREFIX = b"\n# WORKSHOP_STARTER_DATA:"
 # WORKSHOP_GUIDE_DATA:
+# WORKSHOP_STARTER_DATA:
 COMMON_FILES = (
     "setup_config.py", "scripts/startup_setup.html", "scripts/workshop_setup_browser.py",
     "scripts/workshop_hermes_webapp.py", UPDATER_SCRIPT,
@@ -124,39 +127,41 @@ def safe_target(root, name):
     return path
 
 
-def guide_to_install(root, updater):
+def packaged_replacements(root, updater, *, windows):
     try:
-        _, _, data = updater.read_bytes().partition(GUIDE_DATA_PREFIX)
+        program = updater.read_bytes()
     except FileNotFoundError:
-        return None
-    encoded = data.partition(b"\n")[0].strip()
-    if not encoded:
-        return None
-    guide = b64decode(encoded, validate=True)
-    target = safe_target(root, USAGE_GUIDE)
-    try:
-        if target.stat().st_size == len(guide) and target.read_bytes() == guide:
-            return None
-    except FileNotFoundError:
-        pass
-    return guide
+        return {}
+    files = [(USAGE_GUIDE, GUIDE_DATA_PREFIX)]
+    if windows:
+        files.append((WINDOWS_STARTER, STARTER_DATA_PREFIX))
+    replacements = {}
+    for name, marker in files:
+        encoded = program.partition(marker)[2].partition(b"\n")[0].strip()
+        if not encoded:
+            continue
+        content = b64decode(encoded, validate=True)
+        target = safe_target(root, name)
+        if not target.is_file() or target.stat().st_size != len(content) or target.read_bytes() != content:
+            replacements[name] = content
+    return replacements
 
 
-def _write_installed_guide(root):
-    guide = guide_to_install(root, safe_target(root, UPDATER_SCRIPT))
-    if guide is None:
-        return
-    with tempfile.TemporaryDirectory(prefix=".workshop-guide-", dir=root) as directory:
-        staged = Path(directory) / USAGE_GUIDE
-        staged.write_bytes(guide)
-        os.replace(staged, safe_target(root, USAGE_GUIDE))
-    print("Usage guide updated.")
+def _write_installed_files(root, *, windows):
+    replacements = packaged_replacements(root, safe_target(root, UPDATER_SCRIPT), windows=windows)
+    if replacements:
+        with tempfile.TemporaryDirectory(prefix=".workshop-files-", dir=root) as directory:
+            for name, content in replacements.items():
+                staged = Path(directory) / name
+                staged.write_bytes(content)
+                os.replace(staged, safe_target(root, name))
+        print("Packaged launcher files updated.")
 
 
 def sync_installed_guide(root):
     """Complete the first update made by an updater with the original ZIP allowlist."""
     with update_lock(root):
-        _write_installed_guide(root)
+        _write_installed_files(root, windows=os.name == "nt")
 
 
 def download_asset(origin, name, receipt, destination):
@@ -244,7 +249,7 @@ def update(root, release=None, *, check=False):
         tag = manifest["release"]
         if previous.get("release") == tag and previous.get("target") == key:
             if not check:
-                _write_installed_guide(root)
+                _write_installed_files(root, windows=target == "win32-x64")
             print(f"Up to date: {key} {tag}.")
             return
         receipts = {part: manifest["assets"][name] for part, name in assets.items()}
@@ -282,19 +287,22 @@ def update(root, release=None, *, check=False):
                    for part, paths in required.items() for path in paths):
                 raise ValueError("The release is missing launcher or Webapp files.")
             updater = safe_target(stage if "launcher" in changed else root, UPDATER_SCRIPT)
-            guide = guide_to_install(root, updater)
-            if guide is not None:
-                (stage / USAGE_GUIDE).write_bytes(guide)
+            replacements = packaged_replacements(root, updater, windows=target == "win32-x64")
+            for name, content in replacements.items():
+                (stage / name).write_bytes(content)
             next_state = {"release": tag, "target": key, "assets": digests}
             revision = manifest.get("model_revision") or previous.get("model_revision")
             if revision:
                 next_state["model_revision"] = revision
             (stage / STATE).write_text(json.dumps(next_state, indent=2) + "\n", encoding="utf-8")
             replace_files(root, stage, scratch / "backup")
-        if guide is not None:
+        if USAGE_GUIDE in replacements:
             print("Usage guide updated.")
         print(f"Updated {key} to {tag}. User data stays in {root / 'data'}.")
-        launcher = "start_hermes.bat" if target == "win32-x64" else "setup.command"
+        if target == "win32-x64":
+            launcher = WINDOWS_STARTER if (root / WINDOWS_STARTER).is_file() else "start_hermes.bat"
+        else:
+            launcher = "setup.command"
         print(f"Reopen {root / launcher} to confirm the model and start the Webapp.")
 
 
