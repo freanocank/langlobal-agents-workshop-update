@@ -7,7 +7,9 @@
 
 已经有更新器的包可用包内 Python 运行 `scripts/workshop_update.py --root <安装目录>`。首次接入用本仓的 `workshop_update.py`。默认拉取 Latest，验收时传管理员提供的 `--release <标签>`。
 
-更新后重新打开原启动器，在浏览器确认 DeepSeek Flash 配置。Windows 和 macOS 的安装目录会随更新同步 `使用说明.html`。旧更新器首次升级时，说明会在重开原启动器时自动写入。启动页和 Langlobal Agent 聊天页默认使用简体中文，均可切换英文。
+Windows 双击带 Langlobal logo 的 **Start Agent**，macOS 双击 **setup.command**。已有 Windows 旧安装升级后先打开一次原启动器，安装目录会出现 **Start Agent**。每次启动在浏览器确认对话模型，默认是 DeepSeek Flash。Windows 和 macOS 的安装目录会随更新同步 `使用说明.html`。启动页和 Langlobal Agent 聊天页默认使用简体中文，均可切换英文。
+
+美术和销售版用户可在网页的「设置 → 工具与密钥 → Embedding」修改知识库 API 地址和 Key。
 
 PM 版内置 LQA 表格校验和 LQA 日报同步。项目配置和工作资料由有权限的同事在本机提供。
 
