@@ -7,6 +7,6 @@
 
 已经有更新器的包可用包内 Python 运行 `scripts/workshop_update.py --root <安装目录>`。首次接入用本仓的 `workshop_update.py`。默认拉取 Latest，验收时传管理员提供的 `--release <标签>`。
 
-更新后重新打开原启动器，在浏览器确认 DeepSeek Flash 配置。启动页和 Hermes 聊天页默认使用简体中文，均可切换英文。
+更新后重新打开原启动器，在浏览器确认 DeepSeek Flash 配置。Windows 和 macOS 的安装目录会随更新同步 `使用说明.html`。旧更新器首次升级时，说明会在重开原启动器时自动写入。启动页和 Hermes 聊天页默认使用简体中文，均可切换英文。
 
 Hermes Webapp 由 Nous Research 开发，使用 [MIT 许可证](LICENSE.hermes)。
