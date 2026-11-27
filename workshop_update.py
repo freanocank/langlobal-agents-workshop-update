@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,6 +13,8 @@ import re
 import shutil
 import stat
 import tempfile
+import time
+from urllib.error import HTTPError, URLError
 import urllib.request
 import zipfile
 
@@ -70,9 +73,19 @@ def update_lock(root):
         yield
 
 
-def request(url):
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Langlobal-Workshop-Updater"}),
-                                  timeout=75)
+def receive(url, read):
+    request = urllib.request.Request(url, headers={"User-Agent": "Langlobal-Workshop-Updater"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=75) as response:
+                return read(response)
+        except HTTPError as exc:
+            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                raise
+        except (URLError, TimeoutError, HTTPException, ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(attempt + 1)
 
 
 def release_manifest(release):
@@ -80,8 +93,7 @@ def release_manifest(release):
         raise ValueError("Invalid GitHub release tag.")
     route = f"download/{release}" if release else "latest/download"
     origin = f"https://github.com/{REPOSITORY}/releases/{route}"
-    with request(f"{origin}/{MANIFEST}") as remote:
-        manifest = json.loads(remote.read(2_000_000))
+    manifest = receive(f"{origin}/{MANIFEST}", lambda remote: json.loads(remote.read(2_000_000)))
     tag = manifest["release"]
     if manifest["schema"] != 1 or not TAG.fullmatch(tag) or (release and tag != release):
         raise ValueError("Unexpected Workshop release manifest.")
@@ -109,12 +121,24 @@ def safe_target(root, name):
 def download_asset(origin, name, receipt, destination):
     if not ASSET.fullmatch(name):
         raise ValueError("Invalid Workshop release asset name.")
-    with request(f"{origin}/{name}") as remote, destination.open("wb") as output:
-        shutil.copyfileobj(remote, output)
-    with destination.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
-    if destination.stat().st_size != receipt["size"] or digest != receipt["sha256"]:
+    def write(remote):
+        with destination.open("wb") as output:
+            shutil.copyfileobj(remote, output)
+    receive(f"{origin}/{name}", write)
+    if destination.stat().st_size != receipt["size"] or file_hash(destination) != receipt["sha256"]:
         raise ValueError(f"Checksum mismatch for {name}.")
+
+
+def file_hash(path):
+    if not path.is_file():
+        return None
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def is_skill_file(path, target):
+    prefix = "data/skills/" if target == "win32-x64" else "skills/"
+    return path.startswith(prefix) and Path(path).suffix.lower() in {".py", ".md", ".txt", ".yaml", ".yml", ".json", ".ps1", ".sh"}
 
 
 def stage_archive(archive, stage, allowed, seen):
@@ -166,7 +190,7 @@ def update(root, release=None, *, check=False):
     if key not in manifest["targets"]:
         raise ValueError(f"There is no release asset for {key}.")
     assets = manifest["targets"][key]
-    if not isinstance(assets, dict) or set(assets) != {"launcher", "webapp"}:
+    if not isinstance(assets, dict) or set(assets) - {"launcher", "webapp", "skills"} or not {"launcher", "webapp"} <= assets.keys():
         raise ValueError("Invalid update target.")
 
     receipt = root / "hermes-runtime/source/.workshop-source.json"
@@ -177,29 +201,44 @@ def update(root, release=None, *, check=False):
         state = safe_target(root, STATE)
         previous = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
         tag = manifest["release"]
-        total = sum(manifest["assets"][name]["size"] for name in assets.values())
         if previous.get("release") == tag and previous.get("target") == key:
             print(f"Up to date: {key} {tag}.")
             return
+        receipts = {part: manifest["assets"][name] for part, name in assets.items()}
+        digests = {part: receipt["sha256"] for part, receipt in receipts.items()}
+        changed = [part for part in assets if digests[part] != previous.get("assets", {}).get(part)]
+        total = sum(receipts[part]["size"] for part in changed)
         print(f"Update available: {key} -> {tag} ({total:,} bytes).", flush=True)
         if check:
             return
         with tempfile.TemporaryDirectory(prefix=".workshop-stage-", dir=root) as directory:
             scratch = Path(directory)
             stage = scratch / "payload"
+            stage.mkdir()
             seen = set()
-            for part, permitted in (
-                ("launcher", LAUNCH_FILES[target].__contains__), ("webapp", lambda path: path.startswith(WEBAPP)),
-            ):
+            permitted = {
+                "launcher": LAUNCH_FILES[target].__contains__,
+                "webapp": lambda path: path.startswith(WEBAPP),
+                "skills": lambda path: is_skill_file(path, target) and path in receipts["skills"]["previous"],
+            }
+            for part in changed:
                 name = assets[part]
                 print(f"Downloading {name}", flush=True)
                 archive = scratch / f"{part}.zip"
-                download_asset(origin, name, manifest["assets"][name], archive)
-                stage_archive(archive, stage, permitted, seen)
-            required = (*LAUNCH_FILES[target], f"{WEBAPP}index.html")
-            if any(not (stage / path).is_file() for path in required):
+                download_asset(origin, name, receipts[part], archive)
+                stage_archive(archive, stage, permitted[part], seen)
+            if "skills" in changed:
+                for name, before in receipts["skills"]["previous"].items():
+                    source = safe_target(stage, name)
+                    if not source.is_file():
+                        raise ValueError(f"The release is missing {name}.")
+                    if file_hash(safe_target(root, name)) not in {before, file_hash(source)}:
+                        raise ValueError(f"Local changes in {name}; update stopped before writing.")
+            required = {"launcher": LAUNCH_FILES[target], "webapp": (f"{WEBAPP}index.html",)}
+            if any(not ((stage if part in changed else root) / path).is_file()
+                   for part, paths in required.items() for path in paths):
                 raise ValueError("The release is missing launcher or Webapp files.")
-            next_state = {"release": tag, "target": key}
+            next_state = {"release": tag, "target": key, "assets": digests}
             revision = manifest.get("model_revision") or previous.get("model_revision")
             if revision:
                 next_state["model_revision"] = revision
@@ -220,7 +259,7 @@ def main():
         parser.error("Provide the Workshop install directory as --root.")
     try:
         update(args.root.resolve(strict=True), args.release, check=args.check)
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"Workshop update failed: {exc}\n")
 
 
