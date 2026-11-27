@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Download the GitHub release for the installed Workshop role and platform."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import stat
+import tempfile
+import urllib.request
+import zipfile
+
+
+REPOSITORY = "freanocank/langlobal-agents-workshop-update"
+MANIFEST = "workshop-update.json"
+STATE = ".workshop-release.json"
+WEBAPP = "hermes-runtime/source/apps/desktop/dist-webapp/"
+COMMON_FILES = (
+    "setup_config.py", "scripts/startup_setup.html", "scripts/workshop_setup_browser.py",
+    "scripts/workshop_hermes_webapp.py", "scripts/workshop_update.py",
+)
+LAUNCH_FILES = {
+    "win32-x64": COMMON_FILES + ("start_hermes.bat", "scripts/launch_hermes.ps1", "scripts/check_bundle.py"),
+    "darwin-arm64": COMMON_FILES + ("setup.command", "README.md"),
+    "darwin-x64": COMMON_FILES + ("setup.command", "README.md"),
+}
+ID = re.compile(r"[a-z][a-z0-9-]*")
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}")
+ASSET = re.compile(r"[a-z0-9][a-z0-9.-]*\.zip")
+
+
+def installed_agent(root, target):
+    if target == "win32-x64":
+        portable = (root / "scripts/portable_env.bat").read_text(encoding="utf-8-sig")
+        match = re.search(r'^set "?HERMES_PROFILE=([a-z][a-z0-9-]*)-agent"?\s*$', portable, re.I | re.M)
+    else:
+        readme = (root / "README.md").read_text(encoding="utf-8-sig")
+        match = re.search(r"^# ([a-z][a-z0-9-]*) agent\b", readme, re.M)
+    if not match or not ID.fullmatch(match[1]):
+        raise ValueError("Cannot identify this Workshop installation from its bundled profile.")
+    return match[1]
+
+
+def platform_target():
+    system, machine = platform.system().lower(), platform.machine().lower()
+    if system == "windows" and machine in {"amd64", "x86_64", "arm64", "aarch64"}:
+        return "win32-x64"
+    if system == "darwin" and machine in {"arm64", "x86_64"}:
+        return "darwin-arm64" if machine == "arm64" else "darwin-x64"
+    raise ValueError(f"Unsupported Workshop platform {system}/{machine}.")
+
+
+@contextmanager
+def update_lock(root):
+    with (root / ".workshop-update.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("An update is already running for this installation.") from exc
+        yield
+
+
+def request(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Langlobal-Workshop-Updater"}),
+                                  timeout=75)
+
+
+def release_manifest(release):
+    if release and not TAG.fullmatch(release):
+        raise ValueError("Invalid GitHub release tag.")
+    route = f"download/{release}" if release else "latest/download"
+    origin = f"https://github.com/{REPOSITORY}/releases/{route}"
+    with request(f"{origin}/{MANIFEST}") as remote:
+        manifest = json.loads(remote.read(2_000_000))
+    tag = manifest["release"]
+    if manifest["schema"] != 1 or not TAG.fullmatch(tag) or (release and tag != release):
+        raise ValueError("Unexpected Workshop release manifest.")
+    return manifest, f"https://github.com/{REPOSITORY}/releases/download/{tag}"
+
+
+def safe_target(root, name):
+    relative = PurePosixPath(name)
+    if (not relative.parts or relative.is_absolute() or relative.as_posix() != name
+            or any(part == ".." or part.endswith((".", " ")) for part in relative.parts)
+            or any(char in name for char in '\\:<>"|?*') or any(ord(char) < 32 for char in name)):
+        raise ValueError(f"Invalid update path {name!r}.")
+    path = root
+    for part in relative.parts:
+        path = path / part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Update path traverses a link: {name!r}.")
+    return path
+
+
+def download_asset(origin, name, receipt, destination):
+    if not ASSET.fullmatch(name):
+        raise ValueError("Invalid Workshop release asset name.")
+    with request(f"{origin}/{name}") as remote, destination.open("wb") as output:
+        shutil.copyfileobj(remote, output)
+    with destination.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if destination.stat().st_size != receipt["size"] or digest != receipt["sha256"]:
+        raise ValueError(f"Checksum mismatch for {name}.")
+
+
+def stage_archive(archive, stage, allowed, seen):
+    with zipfile.ZipFile(archive) as package:
+        for entry in package.infolist():
+            name = entry.filename
+            if not allowed(name) or name.casefold() in seen or entry.is_dir():
+                raise ValueError(f"Unexpected update member {name!r}.")
+            mode = entry.external_attr >> 16
+            if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                raise ValueError(f"Non-regular update member {name!r}.")
+            path = safe_target(stage, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with package.open(entry) as source, path.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            path.chmod(mode & 0o755 or 0o644)
+            seen.add(name.casefold())
+
+
+def replace_files(root, staged, backup):
+    changes = []
+    try:
+        # Publish the version marker last. Only files owned by the package are staged.
+        files = sorted(path for path in staged.rglob("*") if path.is_file() and path.name != STATE)
+        for source in (*files, staged / STATE):
+            name = source.relative_to(staged).as_posix()
+            target = safe_target(root, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            previous = backup / name
+            if target.exists():
+                previous.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, previous)
+            os.replace(source, target)
+            changes.append((target, previous))
+    except BaseException:
+        for target, previous in reversed(changes):
+            if previous.exists():
+                os.replace(previous, target)
+            else:
+                target.unlink(missing_ok=True)
+        raise
+
+
+def update(root, release=None, *, check=False):
+    target = platform_target()
+    agent = installed_agent(root, target)
+    manifest, origin = release_manifest(release)
+    key = f"{agent}/{target}"
+    if key not in manifest["targets"]:
+        raise ValueError(f"There is no release asset for {key}.")
+    assets = manifest["targets"][key]
+    if not isinstance(assets, dict) or set(assets) != {"launcher", "webapp"}:
+        raise ValueError("Invalid update target.")
+
+    receipt = root / "hermes-runtime/source/.workshop-source.json"
+    installed = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
+    if installed.get("commit") not in manifest["compatible_hermes_commits"]:
+        raise ValueError(f"Installed Hermes {installed.get('version', 'unknown')} needs a compatible runtime package.")
+    with update_lock(root):
+        state = safe_target(root, STATE)
+        previous = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+        tag = manifest["release"]
+        total = sum(manifest["assets"][name]["size"] for name in assets.values())
+        if previous.get("release") == tag and previous.get("target") == key:
+            print(f"Up to date: {key} {tag}.")
+            return
+        print(f"Update available: {key} -> {tag} ({total:,} bytes).", flush=True)
+        if check:
+            return
+        with tempfile.TemporaryDirectory(prefix=".workshop-stage-", dir=root) as directory:
+            scratch = Path(directory)
+            stage = scratch / "payload"
+            seen = set()
+            for part, permitted in (
+                ("launcher", LAUNCH_FILES[target].__contains__), ("webapp", lambda path: path.startswith(WEBAPP)),
+            ):
+                name = assets[part]
+                print(f"Downloading {name}", flush=True)
+                archive = scratch / f"{part}.zip"
+                download_asset(origin, name, manifest["assets"][name], archive)
+                stage_archive(archive, stage, permitted, seen)
+            required = (*LAUNCH_FILES[target], f"{WEBAPP}index.html")
+            if any(not (stage / path).is_file() for path in required):
+                raise ValueError("The release is missing launcher or Webapp files.")
+            next_state = {"release": tag, "target": key}
+            revision = manifest.get("model_revision") or previous.get("model_revision")
+            if revision:
+                next_state["model_revision"] = revision
+            (stage / STATE).write_text(json.dumps(next_state, indent=2) + "\n", encoding="utf-8")
+            replace_files(root, stage, scratch / "backup")
+        print(f"Updated {key} to {tag}. User data stays in {root / 'data'}.")
+        launcher = "start_hermes.bat" if target == "win32-x64" else "setup.command"
+        print(f"Reopen {root / launcher} to confirm the model and start the Webapp.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=os.environ.get("HERMES_PORTABLE_ROOT"), type=Path)
+    parser.add_argument("--release", help="approved GitHub release tag; default: latest stable release")
+    parser.add_argument("--check", action="store_true", help="show the matching release without installing it")
+    args = parser.parse_args()
+    if not args.root:
+        parser.error("Provide the Workshop install directory as --root.")
+    try:
+        update(args.root.resolve(strict=True), args.release, check=args.check)
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+        parser.exit(1, f"Workshop update failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
