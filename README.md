@@ -1,6 +1,6 @@
 # Langlobal Agents Workshop 更新
 
-[完整基础包](https://github.com/freanocank/langlobal-agents-workshop-update/releases/tag/workshop-2026.11.27.1) · [Latest 增量更新](https://github.com/freanocank/langlobal-agents-workshop-update/releases/latest)
+[完整基础包](https://github.com/freanocank/langlobal-agents-workshop-update/releases/tag/workshop-2026.11.27.1) · [下载图文使用说明](https://github.com/freanocank/langlobal-agents-workshop-update/releases/download/workshop-2026.11.27.1/workshop-guide.html) · [Latest 增量更新](https://github.com/freanocank/langlobal-agents-workshop-update/releases/latest)
 
 - 首次安装或需要恢复时，选择自己部门和系统的 `-full.zip`。项目管理、美术、资源和销售均提供 Windows x64 与 Apple Silicon Mac 基础包。完整包带有 Hermes、Python、Webapp 和部门通用技能。知识库和项目专属资料可在本机配置。
 - 已有 Hermes 0.23.4 便携版时，可运行更新器直接从 GitHub 原地升级。更新器按本机安装身份选择资产并校验 SHA-256。现有配置、会话和工作资料留在安装目录的 `data/`。
