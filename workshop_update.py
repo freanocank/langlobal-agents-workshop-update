@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -23,15 +24,21 @@ import zipfile
 REPOSITORY = "freanocank/langlobal-agents-workshop-update"
 MANIFEST = "workshop-update.json"
 STATE = ".workshop-release.json"
-WEBAPP = "hermes-runtime/source/apps/desktop/dist-webapp/"
+RUNTIME_SOURCE = "hermes-runtime/source/"
+SOURCE_RECEIPT = f"{RUNTIME_SOURCE}.workshop-source.json"
+SOURCE_STAMP = f"{RUNTIME_SOURCE}install-stamp.json"
+RUNTIME_PLAN = ".workshop-runtime-delta.json"
+WEBAPP = f"{RUNTIME_SOURCE}apps/desktop/dist-webapp/"
 USAGE_GUIDE = "使用说明.html"
 WINDOWS_STARTER = "Start Agent.exe"
 UPDATER_SCRIPT = "scripts/workshop_update.py"
 # The release builder stores these payloads inside the existing launcher member.
 GUIDE_DATA_PREFIX = b"\n# WORKSHOP_GUIDE_DATA:"
 STARTER_DATA_PREFIX = b"\n# WORKSHOP_STARTER_DATA:"
+RUNTIME_DATA_PREFIX = b"\n# WORKSHOP_RUNTIME_DATA:"
 # WORKSHOP_GUIDE_DATA:
 # WORKSHOP_STARTER_DATA:
+# WORKSHOP_RUNTIME_DATA:
 COMMON_FILES = (
     "setup_config.py", "scripts/startup_setup.html", "scripts/workshop_setup_browser.py",
     "scripts/workshop_hermes_webapp.py", UPDATER_SCRIPT,
@@ -164,6 +171,10 @@ def sync_installed_guide(root):
         _write_installed_files(root, windows=os.name == "nt")
 
 
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
 def download_asset(origin, name, receipt, destination):
     if not ASSET.fullmatch(name):
         raise ValueError("Invalid Workshop release asset name.")
@@ -187,6 +198,10 @@ def is_skill_file(path, target):
     return path.startswith(prefix) and Path(path).suffix.lower() in {".py", ".md", ".txt", ".yaml", ".yml", ".json", ".ps1", ".sh"}
 
 
+def is_runtime_file(path):
+    return path.startswith(RUNTIME_SOURCE) and not path.startswith(WEBAPP)
+
+
 def stage_archive(archive, stage, allowed, seen):
     with zipfile.ZipFile(archive) as package:
         for entry in package.infolist():
@@ -204,20 +219,28 @@ def stage_archive(archive, stage, allowed, seen):
             seen.add(name.casefold())
 
 
-def replace_files(root, staged, backup):
+def replace_files(root, staged, backup, *, remove=()):
     changes = []
     try:
-        # Publish the version marker last. Only files owned by the package are staged.
-        files = sorted(path for path in staged.rglob("*") if path.is_file() and path.name != STATE)
-        for source in (*files, staged / STATE):
-            name = source.relative_to(staged).as_posix()
+        for name in sorted(remove):
+            target = safe_target(root, name)
+            if target.exists():
+                previous = backup / name
+                previous.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(target, previous)
+                changes.append((target, previous))
+        # Mark the new runtime only after it and its Web App are in place.
+        markers = (SOURCE_RECEIPT, STATE)
+        files = sorted(path.relative_to(staged).as_posix() for path in staged.rglob("*") if path.is_file())
+        ordered = [name for name in files if name not in markers] + [name for name in markers if name in files]
+        for name in ordered:
             target = safe_target(root, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             previous = backup / name
             if target.exists():
                 previous.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, previous)
-            os.replace(source, target)
+            os.replace(staged / name, target)
             changes.append((target, previous))
     except BaseException:
         for target, previous in reversed(changes):
@@ -226,6 +249,115 @@ def replace_files(root, staged, backup):
             else:
                 target.unlink(missing_ok=True)
         raise
+
+
+def stop_installed_gateway(root):
+    home = root / "data"
+    if not (home / "gateway.lock").exists():
+        return
+    relative_python = "python.exe" if os.name == "nt" else "bin/python3.14"
+    python = root / "hermes-runtime/python" / relative_python
+    env = os.environ.copy()
+    for name in ("PYTHONHOME", "PYTHONPATH"):
+        env.pop(name, None)
+    env.update(HERMES_HOME=str(home), PYTHONNOUSERSITE="1")
+    # Ask the old runtime about the gateway for this exact installation only.
+    result = subprocess.run([str(python), "-B", "-X", "utf8", "-c", '''
+import sys
+from pathlib import Path
+from gateway.status import get_running_pid, is_gateway_runtime_lock_active
+from hermes_cli.gateway_lifecycle_guards import live_work
+from hermes_cli.gateway import stop_profile_gateway
+
+home = Path(sys.argv[1])
+lock = home / "gateway.lock"
+if is_gateway_runtime_lock_active(lock):
+    if get_running_pid(home / "gateway.pid", cleanup_stale=False) is None:
+        sys.exit("Could not identify this installation's running gateway.")
+    work = live_work(home)
+    if work is None or work.get("active_work") or int(work.get("active_agents") or 0):
+        sys.exit("Wait for this Agent's running work to finish before restarting.")
+    stop_profile_gateway()
+    if is_gateway_runtime_lock_active(lock):
+        sys.exit("This installation's old gateway is still running.")
+''', str(home)], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ValueError(detail[-1] if detail else "Could not stop this installation's old gateway.")
+
+
+def validate_runtime_delta(root, stage, new_commit):
+    index = stage / RUNTIME_PLAN
+    plan = read_json(index)
+    index.unlink()
+    previous, removed = plan["previous"], plan["removed"]
+    packaged = {path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()}
+    if (set(previous) != packaged or packaged.intersection(removed)
+            or any(not is_runtime_file(name) for name in removed)
+            or not {SOURCE_RECEIPT, SOURCE_STAMP} <= packaged
+            or read_json(stage / SOURCE_RECEIPT).get("commit") != new_commit
+            or read_json(stage / SOURCE_STAMP).get("commit") != new_commit):
+        raise ValueError("Invalid Workshop runtime delta.")
+    for name, before in previous.items():
+        if name in {SOURCE_RECEIPT, SOURCE_STAMP}:
+            continue
+        path = safe_target(root, name)
+        if ((path.exists() and not path.is_file())
+                or file_hash(path) not in {before, file_hash(stage / name)}):
+            raise ValueError(f"Local changes in {name}; runtime update stopped before writing.")
+    for name, before in removed.items():
+        path = safe_target(root, name)
+        if path.exists() and file_hash(path) != before:
+            raise ValueError(f"Local changes in {name}; runtime update stopped before writing.")
+    return removed
+
+
+def finish_runtime_upgrade(root):
+    """Complete a runtime update after the old Agent has reported the launcher update."""
+    updater = safe_target(root, UPDATER_SCRIPT)
+    program = updater.read_bytes()
+    encoded = program.partition(RUNTIME_DATA_PREFIX)[2].partition(b"\n")[0].strip()
+    if not encoded:
+        return
+    pending = json.loads(b64decode(encoded, validate=True))
+    with update_lock(root):
+        if read_json(safe_target(root, SOURCE_RECEIPT)).get("commit") != pending["from"]:
+            return
+        state = read_json(safe_target(root, STATE))
+        if state.get("release") != pending["release"]:
+            return
+        target = platform_target()
+        key = f"{installed_agent(root, target)}/{target}"
+        manifest, origin = release_manifest(pending["release"])
+        transition = manifest["runtime_upgrade"]
+        if state.get("target") != key or transition["from"] != pending["from"] or key not in manifest["targets"]:
+            raise ValueError("Runtime upgrade does not match this installation.")
+
+        print(f"Completing the Workshop runtime upgrade for {key}...", flush=True)
+        with tempfile.TemporaryDirectory(prefix=".workshop-runtime-", dir=root) as directory:
+            scratch = Path(directory)
+            stage = scratch / "payload"
+            stage.mkdir()
+            seen = set()
+            runtime = transition["payloads"][target]
+            archive = scratch / "runtime.zip"
+            download_asset(origin, runtime, manifest["assets"][runtime], archive)
+            stage_archive(archive, stage, lambda name: name == RUNTIME_PLAN or is_runtime_file(name), seen)
+            removed = validate_runtime_delta(root, stage, transition["to"])
+
+            webapp = transition["webapp"]
+            archive = scratch / "webapp.zip"
+            receipt = manifest["assets"][webapp]
+            download_asset(origin, webapp, receipt, archive)
+            stage_archive(archive, stage, lambda name: name.startswith(WEBAPP), seen)
+            if not (stage / WEBAPP / "index.html").is_file():
+                raise ValueError("The runtime upgrade is missing the new Web App.")
+            state["assets"]["webapp"] = receipt["sha256"]
+            (stage / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            stop_installed_gateway(root)
+            replace_files(root, stage, scratch / "backup", remove=removed)
+        print(f"Workshop runtime upgrade complete for {key}.", flush=True)
 
 
 def update(root, release=None, *, check=False):
@@ -239,23 +371,32 @@ def update(root, release=None, *, check=False):
     if not isinstance(assets, dict) or set(assets) - {"launcher", "webapp", "skills"} or not {"launcher", "webapp"} <= assets.keys():
         raise ValueError("Invalid update target.")
 
-    receipt = root / "hermes-runtime/source/.workshop-source.json"
-    installed = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
-    if installed.get("commit") not in manifest["compatible_hermes_commits"]:
-        raise ValueError(f"Installed Hermes {installed.get('version', 'unknown')} needs a compatible runtime package.")
     with update_lock(root):
-        state = safe_target(root, STATE)
-        previous = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+        installed = read_json(safe_target(root, SOURCE_RECEIPT))
+        if installed.get("commit") not in manifest["compatible_hermes_commits"]:
+            raise ValueError(f"Installed Hermes {installed.get('version', 'unknown')} needs a compatible runtime package.")
+        transition = manifest.get("runtime_upgrade")
+        runtime_pending = bool(transition and installed.get("commit") == transition["from"])
+        if transition and installed.get("commit") == transition["to"]:
+            assets = {**assets, "webapp": transition["webapp"]}
+        previous = read_json(safe_target(root, STATE))
         tag = manifest["release"]
-        if previous.get("release") == tag and previous.get("target") == key:
-            if not check:
-                _write_installed_files(root, windows=target == "win32-x64")
-            print(f"Up to date: {key} {tag}.")
-            return
         receipts = {part: manifest["assets"][name] for part, name in assets.items()}
         digests = {part: receipt["sha256"] for part, receipt in receipts.items()}
-        changed = [part for part in assets if digests[part] != previous.get("assets", {}).get(part)]
+        previous_assets = previous.get("assets", {})
+        changed = [part for part in assets if digests[part] != previous_assets.get(part)]
+        if previous.get("release") == tag and previous.get("target") == key and not changed:
+            if not check:
+                _write_installed_files(root, windows=target == "win32-x64")
+            if runtime_pending:
+                print(f"Update ready: {key} {tag}. Reopen the launcher to finish the runtime upgrade.")
+            else:
+                print(f"Up to date: {key} {tag}.")
+            return
         total = sum(receipts[part]["size"] for part in changed)
+        if runtime_pending:
+            total += sum(manifest["assets"][name]["size"]
+                         for name in (transition["payloads"][target], transition["webapp"]))
         print(f"Update available: {key} -> {tag} ({total:,} bytes).", flush=True)
         if check:
             return
@@ -298,7 +439,8 @@ def update(root, release=None, *, check=False):
             replace_files(root, stage, scratch / "backup")
         if USAGE_GUIDE in replacements:
             print("Usage guide updated.")
-        print(f"Updated {key} to {tag}. User data stays in {root / 'data'}.")
+        status = "Update ready for" if runtime_pending else "Updated"
+        print(f"{status} {key} to {tag}. User data stays in {root / 'data'}.")
         if target == "win32-x64":
             launcher = WINDOWS_STARTER if (root / WINDOWS_STARTER).is_file() else "start_hermes.bat"
         else:
