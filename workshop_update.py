@@ -1,465 +1,310 @@
 #!/usr/bin/env python3
-"""Download the GitHub release for the installed Workshop role and platform."""
+"""Update a Workshop installation, or migrate an older one to a new folder."""
 
 import argparse
-from base64 import b64decode
-from contextlib import contextmanager
-import hashlib
+from contextlib import closing
 from http.client import HTTPException
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
-from pathlib import Path, PurePosixPath
-import platform
+from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
-import urllib.request
-import zipfile
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+from zipfile import BadZipFile, ZipFile
 
 
 REPOSITORY = "freanocank/langlobal-agents-workshop-update"
-MANIFEST = "workshop-update.json"
-STATE = ".workshop-release.json"
-RUNTIME_SOURCE = "hermes-runtime/source/"
-SOURCE_RECEIPT = f"{RUNTIME_SOURCE}.workshop-source.json"
-SOURCE_STAMP = f"{RUNTIME_SOURCE}install-stamp.json"
-RUNTIME_PLAN = ".workshop-runtime-delta.json"
-WEBAPP = f"{RUNTIME_SOURCE}apps/desktop/dist-webapp/"
-USAGE_GUIDE = "使用说明.html"
-WINDOWS_STARTER = "Start Agent.exe"
-UPDATER_SCRIPT = "scripts/workshop_update.py"
-# The release builder stores these payloads inside the existing launcher member.
-GUIDE_DATA_PREFIX = b"\n# WORKSHOP_GUIDE_DATA:"
-STARTER_DATA_PREFIX = b"\n# WORKSHOP_STARTER_DATA:"
-RUNTIME_DATA_PREFIX = b"\n# WORKSHOP_RUNTIME_DATA:"
-# WORKSHOP_GUIDE_DATA:
-# WORKSHOP_STARTER_DATA:
-# WORKSHOP_RUNTIME_DATA:
-COMMON_FILES = (
-    "setup_config.py", "scripts/startup_setup.html", "scripts/workshop_setup_browser.py",
-    "scripts/workshop_hermes_webapp.py", UPDATER_SCRIPT,
-)
-LAUNCH_FILES = {
-    "win32-x64": COMMON_FILES + ("start_hermes.bat", "scripts/launch_hermes.ps1", "scripts/check_bundle.py"),
-    "darwin-arm64": COMMON_FILES + ("setup.command", "README.md"),
-    "darwin-x64": COMMON_FILES + ("setup.command", "README.md"),
+UPDATER_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/workshop_update_runtime.py"
+BASE_RELEASE = "workshop-2026.11.27.1"
+BASE_ORIGIN = f"https://github.com/{REPOSITORY}/releases/download/{BASE_RELEASE}"
+MIGRATION = ".workshop-migrated.json"
+ROLES = {"art", "pm", "resource", "sales"}
+SKIP_DATA = {
+    "audio_cache", "cache", "cron", "gateway-connections.json", "gateway_state.json", "hooks",
+    "image_cache", "logs", "models_dev_cache.json", "node_modules", "pairing", "plugins", "state",
+    "user_secrets.bat", "user_secrets.env", "auth.json", "config.yaml", ".skills_prompt_snapshot.json",
+    ".update_check", "SOUL.md", "__pycache__",
 }
-ID = re.compile(r"[a-z][a-z0-9-]*")
-TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}")
-ASSET = re.compile(r"[a-z0-9][a-z0-9.-]*\.zip")
 
 
-def installed_agent(root, target):
-    if target == "win32-x64":
-        portable = (root / "scripts/portable_env.bat").read_text(encoding="utf-8-sig")
-        match = re.search(r'^set "?HERMES_PROFILE=([a-z][a-z0-9-]*)-agent"?\s*$', portable, re.I | re.M)
-    else:
-        readme = (root / "README.md").read_text(encoding="utf-8-sig")
-        match = re.search(r"^# ([a-z][a-z0-9-]*) agent\b", readme, re.M)
-    if not match or not ID.fullmatch(match[1]):
-        raise ValueError("Cannot identify this Workshop installation from its bundled profile.")
-    return match[1]
-
-
-def platform_target():
-    system, machine = platform.system().lower(), platform.machine().lower()
-    if system == "windows" and machine in {"amd64", "x86_64", "arm64", "aarch64"}:
-        return "win32-x64"
-    if system == "darwin" and machine in {"arm64", "x86_64"}:
-        return "darwin-arm64" if machine == "arm64" else "darwin-x64"
-    raise ValueError(f"Unsupported Workshop platform {system}/{machine}.")
-
-
-@contextmanager
-def update_lock(root):
-    with (root / ".workshop-update.lock").open("a+b") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise ValueError("An update is already running for this installation.") from exc
-        yield
-
-
-def receive(url, read):
-    request = urllib.request.Request(url, headers={"User-Agent": "Langlobal-Workshop-Updater"})
+def load_updater(directory):
+    module_path = directory / "workshop_update.py"
+    request = Request(UPDATER_URL, headers={"User-Agent": "Langlobal-Workshop-Upgrader"})
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(request, timeout=75) as response:
-                return read(response)
-        except HTTPError as exc:
-            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
-                raise
-        except (URLError, TimeoutError, HTTPException, ConnectionError):
+            with urlopen(request, timeout=60) as response:
+                module_path.write_bytes(response.read(256 * 1024))
+            break
+        except (URLError, TimeoutError, HTTPException):
             if attempt == 2:
                 raise
-        time.sleep(attempt + 1)
+            time.sleep(attempt + 1)
+    spec = spec_from_file_location("workshop_update", module_path)
+    updater = module_from_spec(spec)
+    spec.loader.exec_module(updater)
+    return updater
 
 
-def release_manifest(release):
-    if release and not TAG.fullmatch(release):
-        raise ValueError("Invalid GitHub release tag.")
-    route = f"download/{release}" if release else "latest/download"
-    origin = f"https://github.com/{REPOSITORY}/releases/{route}"
-    manifest = receive(f"{origin}/{MANIFEST}", lambda remote: json.loads(remote.read(2_000_000)))
-    tag = manifest["release"]
-    if manifest["schema"] != 1 or not TAG.fullmatch(tag) or (release and tag != release):
-        raise ValueError("Unexpected Workshop release manifest.")
-    return manifest, f"https://github.com/{REPOSITORY}/releases/download/{tag}"
-
-
-def safe_target(root, name):
-    relative = PurePosixPath(name)
-    if (not relative.parts or relative.is_absolute() or relative.as_posix() != name
-            or any(part == ".." or part.endswith((".", " ")) for part in relative.parts)
-            or any(char in name for char in '\\:<>"|?*') or any(ord(char) < 32 for char in name)):
-        raise ValueError(f"Invalid update path {name!r}.")
-    path = root
-    for part in relative.parts:
-        path = path / part
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Update path traverses a link: {name!r}.")
-    return path
-
-
-def packaged_replacements(root, updater, *, windows):
+def identify_agent(updater, root, target, specified):
+    launchers = ("start_hermes.bat", "Start Agent.exe") if target == "win32-x64" else ("setup.command",)
+    if not any((root / launcher).is_file() for launcher in launchers):
+        raise ValueError("Pass the folder that contains the original Langlobal Agent launcher.")
     try:
-        program = updater.read_bytes()
-    except FileNotFoundError:
-        return {}
-    files = [(USAGE_GUIDE, GUIDE_DATA_PREFIX)]
-    if windows:
-        files.append((WINDOWS_STARTER, STARTER_DATA_PREFIX))
-    replacements = {}
-    for name, marker in files:
-        encoded = program.partition(marker)[2].partition(b"\n")[0].strip()
-        if not encoded:
-            continue
-        content = b64decode(encoded, validate=True)
-        target = safe_target(root, name)
-        if not target.is_file() or target.stat().st_size != len(content) or target.read_bytes() != content:
-            replacements[name] = content
-    return replacements
+        role = updater.installed_agent(root, target)
+    except (FileNotFoundError, ValueError):
+        matches = {name for name in ROLES if any(
+            (root / folder / f"{name}-agent/SKILL.md").is_file() for folder in ("skills", "data/skills")
+        )}
+        role = matches.pop() if len(matches) == 1 else specified
+    if role not in ROLES:
+        raise ValueError("Could not confirm the department. Pass --agent art, pm, resource, or sales.")
+    if specified and specified != role:
+        raise ValueError(f"The installation identifies itself as {role}, not {specified}.")
+    return role
 
 
-def _write_installed_files(root, *, windows):
-    replacements = packaged_replacements(root, safe_target(root, UPDATER_SCRIPT), windows=windows)
-    if replacements:
-        with tempfile.TemporaryDirectory(prefix=".workshop-files-", dir=root) as directory:
-            for name, content in replacements.items():
-                staged = Path(directory) / name
-                staged.write_bytes(content)
-                os.replace(staged, safe_target(root, name))
-        print("Packaged launcher files updated.")
+def download_base(updater, name, destination):
+    sums = updater.receive(f"{BASE_ORIGIN}/SHA256SUMS", lambda stream: stream.read(32_768).decode("ascii"))
+    checksums = dict((filename, digest) for digest, filename in
+                     re.findall(r"^([a-f0-9]{64})[ \t]+\*?([^\s]+)$", sums, re.M))
+    if name not in checksums:
+        raise ValueError(f"The published base checksum is missing for {name}.")
+
+    def save(stream):
+        size = int(stream.headers.get("Content-Length", 0))
+        if size and shutil.disk_usage(destination.parent).free < size:
+            raise OSError("The installation disk has insufficient space for the base download.")
+        downloaded = 0
+        milestone = 100 * 1024 * 1024
+        with destination.open("wb") as file:
+            while chunk := stream.read(1024 * 1024):
+                file.write(chunk)
+                downloaded += len(chunk)
+                if downloaded >= milestone:
+                    print(f"Base downloaded: {downloaded // (1024 * 1024)} MiB", flush=True)
+                    milestone += 100 * 1024 * 1024
+
+    print(f"Downloading the published full base {name}...", flush=True)
+    updater.receive(f"{BASE_ORIGIN}/{name}", save)
+    if updater.file_hash(destination) != checksums[name]:
+        raise ValueError(f"The full base checksum does not match for {name}.")
 
 
-def sync_installed_guide(root):
-    """Complete the first update made by an updater with the original ZIP allowlist."""
-    with update_lock(root):
-        _write_installed_files(root, windows=os.name == "nt")
-
-
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-
-
-def download_asset(origin, name, receipt, destination):
-    if not ASSET.fullmatch(name):
-        raise ValueError("Invalid Workshop release asset name.")
-    def write(remote):
-        with destination.open("wb") as output:
-            shutil.copyfileobj(remote, output)
-    receive(f"{origin}/{name}", write)
-    if destination.stat().st_size != receipt["size"] or file_hash(destination) != receipt["sha256"]:
-        raise ValueError(f"Checksum mismatch for {name}.")
-
-
-def file_hash(path):
-    if not path.is_file():
-        return None
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
-def is_skill_file(path, target):
-    prefix = "data/skills/" if target == "win32-x64" else "skills/"
-    return path.startswith(prefix) and Path(path).suffix.lower() in {".py", ".md", ".txt", ".yaml", ".yml", ".json", ".ps1", ".sh"}
-
-
-def is_runtime_file(path):
-    return path.startswith(RUNTIME_SOURCE) and not path.startswith(WEBAPP)
-
-
-def stage_archive(archive, stage, allowed, seen):
-    with zipfile.ZipFile(archive) as package:
-        for entry in package.infolist():
-            name = entry.filename
-            if not allowed(name) or name.casefold() in seen or entry.is_dir():
-                raise ValueError(f"Unexpected update member {name!r}.")
-            mode = entry.external_attr >> 16
-            if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
-                raise ValueError(f"Non-regular update member {name!r}.")
-            path = safe_target(stage, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with package.open(entry) as source, path.open("xb") as output:
-                shutil.copyfileobj(source, output)
-            path.chmod(mode & 0o755 or 0o644)
+def extract_base(updater, archive, directory, folder, *, windows):
+    seen = set()
+    links = []
+    with ZipFile(archive) as bundle:
+        if shutil.disk_usage(directory).free < sum(entry.file_size for entry in bundle.infolist()):
+            raise OSError("The installation disk has insufficient space to unpack the base.")
+        for entry in bundle.infolist():
+            name = entry.filename.rstrip("/")
+            if (name != folder and not name.startswith(folder + "/")) or name.casefold() in seen:
+                raise ValueError(f"Unexpected base member {name!r}.")
             seen.add(name.casefold())
-
-
-def replace_files(root, staged, backup, *, remove=()):
-    changes = []
-    try:
-        for name in sorted(remove):
-            target = safe_target(root, name)
-            if target.exists():
-                previous = backup / name
-                previous.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(target, previous)
-                changes.append((target, previous))
-        # Mark the new runtime only after it and its Web App are in place.
-        markers = (SOURCE_RECEIPT, STATE)
-        files = sorted(path.relative_to(staged).as_posix() for path in staged.rglob("*") if path.is_file())
-        ordered = [name for name in files if name not in markers] + [name for name in markers if name in files]
-        for name in ordered:
-            target = safe_target(root, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            previous = backup / name
-            if target.exists():
-                previous.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, previous)
-            os.replace(staged / name, target)
-            changes.append((target, previous))
-    except BaseException:
-        for target, previous in reversed(changes):
-            if previous.exists():
-                os.replace(previous, target)
+            path = updater.safe_target(directory, name)
+            mode = entry.external_attr >> 16
+            if entry.is_dir():
+                path.mkdir(parents=True, exist_ok=True)
+            elif stat.S_ISLNK(mode) and not windows:
+                link = bundle.read(entry).decode("utf-8")
+                if not link or Path(link).name != link or link in {".", ".."} or "\\" in link:
+                    raise ValueError(f"Unexpected base link {name!r}.")
+                links.append((path, link))
+            elif stat.S_IFMT(mode) in (0, stat.S_IFREG):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(entry) as source, path.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                path.chmod(mode & 0o755 or 0o644)
             else:
-                target.unlink(missing_ok=True)
-        raise
+                raise ValueError(f"Unsupported base member {name!r}.")
+    for path, link in links:
+        if not (path.parent / link).is_file():
+            raise ValueError(f"Missing target of base link {path.name!r}.")
+        path.symlink_to(link)
+    return directory / folder
 
 
-def stop_installed_gateway(root):
-    home = root / "data"
-    if not (home / "gateway.lock").exists():
+def backup_database(source, destination):
+    last_progress = time.monotonic()
+
+    def progress(status, _remaining, _total):
+        nonlocal last_progress
+        if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            last_progress = time.monotonic()
+        elif time.monotonic() - last_progress > 30:
+            raise TimeoutError(f"The SQLite database is still busy: {source.name}.")
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original:
+        with closing(sqlite3.connect(destination)) as copy:
+            original.backup(copy, pages=128, progress=progress, sleep=0.05)
+
+
+def copy_saved_item(source, destination):
+    info = source.lstat()
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or source.name in {"__pycache__", ".DS_Store"}
+            or source.name.endswith((".pyc", ".lock", "-shm", "-wal", "-journal"))):
         return
-    relative_python = "python.exe" if os.name == "nt" else "bin/python3.14"
-    python = root / "hermes-runtime/python" / relative_python
-    env = os.environ.copy()
-    for name in ("PYTHONHOME", "PYTHONPATH"):
-        env.pop(name, None)
-    env.update(HERMES_HOME=str(home), PYTHONNOUSERSITE="1")
-    # Ask the old runtime about the gateway for this exact installation only.
-    result = subprocess.run([str(python), "-B", "-X", "utf8", "-c", '''
-import sys
+    if stat.S_ISDIR(info.st_mode):
+        destination.mkdir(exist_ok=True)
+        for child in source.iterdir():
+            copy_saved_item(child, destination / child.name)
+    elif stat.S_ISREG(info.st_mode) and not destination.exists():
+        if source.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+            with source.open("rb") as stream:
+                sqlite = stream.read(16) == b"SQLite format 3\x00"
+            if sqlite:
+                backup_database(source, destination)
+                return
+        shutil.copy2(source, destination)
+
+
+def migrate_data(updater, root, installed, *, windows, role):
+    source = updater.safe_target(root, "data")
+    data = installed / "data"
+    data.mkdir(exist_ok=True)
+    if not source.is_dir():
+        return
+    print("Copying saved conversations, knowledge bases and local files...", flush=True)
+    for item in source.iterdir():
+        if item.name not in SKIP_DATA and item.name != "skills" and not item.name.startswith("gateway."):
+            if item.name in {"state.db", "knowledge.db", ".env"} and not item.is_symlink():
+                updater.safe_target(root, f"data/{item.name}")
+                (data / item.name).unlink(missing_ok=True)
+            copy_saved_item(item, data / item.name)
+
+    skills = updater.safe_target(root, "data/skills")
+    if skills.is_dir():
+        directory = data / "skills"
+        directory.mkdir(exist_ok=True)
+        for item in skills.iterdir():
+            if not (directory / item.name).exists() and not (installed / "skills" / item.name).exists():
+                copy_saved_item(item, directory / item.name)
+
+    for name in ("config.yaml", "user_secrets.bat" if windows else "user_secrets.env"):
+        updater.safe_target(root, f"data/{name}")
+    python = installed / ("python/python.exe" if windows else "hermes-runtime/python/bin/python3.14")
+    env = {key: value for key, value in os.environ.items() if key not in {"PYTHONHOME", "PYTHONPATH", "HERMES_HOME"}}
+    # Use the new package's YAML reader and credential writer instead of sourcing an old shell file.
+    completed = subprocess.run([str(python), "-B", "-X", "utf8", "-c", '''
 from pathlib import Path
-from gateway.status import get_running_pid, is_gateway_runtime_lock_active
-from hermes_cli.gateway_lifecycle_guards import live_work
-from hermes_cli.gateway import stop_profile_gateway
-
-home = Path(sys.argv[1])
-lock = home / "gateway.lock"
-if is_gateway_runtime_lock_active(lock):
-    if get_running_pid(home / "gateway.pid", cleanup_stale=False) is None:
-        sys.exit("Could not identify this installation's running gateway.")
-    work = live_work(home)
-    if work is None or work.get("active_work") or int(work.get("active_agents") or 0):
-        sys.exit("Wait for this Agent's running work to finish before restarting.")
-    stop_profile_gateway()
-    if is_gateway_runtime_lock_active(lock):
-        sys.exit("This installation's old gateway is still running.")
-''', str(home)], cwd=root, env=env, stdin=subprocess.DEVNULL,
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=90)
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip().splitlines()
-        raise ValueError(detail[-1] if detail else "Could not stop this installation's old gateway.")
-
-
-def validate_runtime_delta(root, stage, new_commit):
-    index = stage / RUNTIME_PLAN
-    plan = read_json(index)
-    index.unlink()
-    previous, removed = plan["previous"], plan["removed"]
-    packaged = {path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()}
-    if (set(previous) != packaged or packaged.intersection(removed)
-            or any(not is_runtime_file(name) for name in removed)
-            or not {SOURCE_RECEIPT, SOURCE_STAMP} <= packaged
-            or read_json(stage / SOURCE_RECEIPT).get("commit") != new_commit
-            or read_json(stage / SOURCE_STAMP).get("commit") != new_commit):
-        raise ValueError("Invalid Workshop runtime delta.")
-    for name, before in previous.items():
-        if name in {SOURCE_RECEIPT, SOURCE_STAMP}:
-            continue
-        path = safe_target(root, name)
-        if ((path.exists() and not path.is_file())
-                or file_hash(path) not in {before, file_hash(stage / name)}):
-            raise ValueError(f"Local changes in {name}; runtime update stopped before writing.")
-    for name, before in removed.items():
-        path = safe_target(root, name)
-        if path.exists() and file_hash(path) != before:
-            raise ValueError(f"Local changes in {name}; runtime update stopped before writing.")
-    return removed
+import io
+import sys
+source, package = map(Path, sys.argv[1:3])
+embedding_enabled = sys.argv[3] in {'art', 'sales'}
+sys.path.insert(0, str(package))
+import setup_config as setup
+config = None
+old = source / 'config.yaml'
+if old.is_file():
+    try:
+        config = setup.yaml.safe_load(old.read_text(encoding='utf-8-sig'))
+    except (UnicodeError, setup.yaml.YAMLError):
+        config = None
+    if isinstance(config, dict):
+        for name in ('gateway', 'cron', 'hooks'):
+            config.pop(name, None)
+    else:
+        config = None
+        print('The legacy settings file was retained in the original installation.')
+setup.SECRETS_PATH = str(source / setup.SECRETS_FILENAME)
+saved = setup.read_secret_file()
+keys = {setup.LLM_API_KEY_ENV, 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'EMBED_API_KEY', 'EMBED_BASE_URL'}
+data = package / 'data'
+dotenv_path = data / '.env'
+snapshot = setup.snapshot_file(dotenv_path)
+dotenv_text, _ = setup.decode_dotenv(snapshot or b'')
+dotenv = setup.dotenv_values(stream=io.StringIO(dotenv_text), interpolate=False)
+credentials = {k: v for k, v in saved.items() if k in keys and v and not dotenv.get(k)}
+if embedding_enabled and (dotenv.get('EMBED_API_KEY') or credentials.get('EMBED_API_KEY')):
+    if config is None:
+        template = data / 'config.yaml'
+        config = setup.yaml.safe_load((template if template.exists() else package / 'content/config.yaml').read_text())
+    setup._enable_embedding_passthrough(config)
+setup.CONFIG_PATH = str(data / 'config.yaml')
+setup.SECRETS_PATH = str(data / setup.SECRETS_FILENAME)
+setup.save_setup(config, credentials, dotenv_path, snapshot)
+''', str(source), str(installed), role], env=env, cwd=installed)
+    if completed.returncode:
+        raise ValueError("The new installation could not read the saved settings. The original folder is intact.")
 
 
-def finish_runtime_upgrade(root):
-    """Complete a runtime update after the old Agent has reported the launcher update."""
-    updater = safe_target(root, UPDATER_SCRIPT)
-    program = updater.read_bytes()
-    encoded = program.partition(RUNTIME_DATA_PREFIX)[2].partition(b"\n")[0].strip()
-    if not encoded:
-        return
-    pending = json.loads(b64decode(encoded, validate=True))
-    with update_lock(root):
-        if read_json(safe_target(root, SOURCE_RECEIPT)).get("commit") != pending["from"]:
-            return
-        state = read_json(safe_target(root, STATE))
-        if state.get("release") != pending["release"]:
-            return
-        target = platform_target()
-        key = f"{installed_agent(root, target)}/{target}"
-        manifest, origin = release_manifest(pending["release"])
-        transition = manifest["runtime_upgrade"]
-        if state.get("target") != key or transition["from"] != pending["from"] or key not in manifest["targets"]:
-            raise ValueError("Runtime upgrade does not match this installation.")
-
-        print(f"Completing the Workshop runtime upgrade for {key}...", flush=True)
-        with tempfile.TemporaryDirectory(prefix=".workshop-runtime-", dir=root) as directory:
-            scratch = Path(directory)
-            stage = scratch / "payload"
-            stage.mkdir()
-            seen = set()
-            runtime = transition["payloads"][target]
-            archive = scratch / "runtime.zip"
-            download_asset(origin, runtime, manifest["assets"][runtime], archive)
-            stage_archive(archive, stage, lambda name: name == RUNTIME_PLAN or is_runtime_file(name), seen)
-            removed = validate_runtime_delta(root, stage, transition["to"])
-
-            webapp = transition["webapp"]
-            archive = scratch / "webapp.zip"
-            receipt = manifest["assets"][webapp]
-            download_asset(origin, webapp, receipt, archive)
-            stage_archive(archive, stage, lambda name: name.startswith(WEBAPP), seen)
-            if not (stage / WEBAPP / "index.html").is_file():
-                raise ValueError("The runtime upgrade is missing the new Web App.")
-            state["assets"]["webapp"] = receipt["sha256"]
-            (stage / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-            stop_installed_gateway(root)
-            replace_files(root, stage, scratch / "backup", remove=removed)
-        print(f"Workshop runtime upgrade complete for {key}.", flush=True)
-
-
-def update(root, release=None, *, check=False):
-    target = platform_target()
-    agent = installed_agent(root, target)
-    manifest, origin = release_manifest(release)
-    key = f"{agent}/{target}"
+def upgrade(updater, root, *, agent=None, release=None, check=False, launch=False):
+    target = updater.platform_target()
+    role = identify_agent(updater, root, target, agent)
+    key = f"{role}/{target}"
+    manifest, _ = updater.release_manifest(release)
+    release = manifest["release"]
     if key not in manifest["targets"]:
-        raise ValueError(f"There is no release asset for {key}.")
-    assets = manifest["targets"][key]
-    if not isinstance(assets, dict) or set(assets) - {"launcher", "webapp", "skills"} or not {"launcher", "webapp"} <= assets.keys():
-        raise ValueError("Invalid update target.")
+        raise ValueError(f"No published package for {key}.")
+    identity = updater.read_json(updater.safe_target(root, updater.SOURCE_RECEIPT))
+    if identity.get("commit") in manifest["compatible_hermes_commits"]:
+        updater.update(root, release, check=check)
+        return
 
-    with update_lock(root):
-        installed = read_json(safe_target(root, SOURCE_RECEIPT))
-        if installed.get("commit") not in manifest["compatible_hermes_commits"]:
-            raise ValueError(f"Installed Hermes {installed.get('version', 'unknown')} needs a compatible runtime package.")
-        transition = manifest.get("runtime_upgrade")
-        runtime_pending = bool(transition and installed.get("commit") == transition["from"])
-        if transition and installed.get("commit") == transition["to"]:
-            assets = {**assets, "webapp": transition["webapp"]}
-        previous = read_json(safe_target(root, STATE))
-        tag = manifest["release"]
-        receipts = {part: manifest["assets"][name] for part, name in assets.items()}
-        digests = {part: receipt["sha256"] for part, receipt in receipts.items()}
-        previous_assets = previous.get("assets", {})
-        changed = [part for part in assets if digests[part] != previous_assets.get(part)]
-        if previous.get("release") == tag and previous.get("target") == key and not changed:
-            if not check:
-                _write_installed_files(root, windows=target == "win32-x64")
-            if runtime_pending:
-                print(f"Update ready: {key} {tag}. Reopen the launcher to finish the runtime upgrade.")
-            else:
-                print(f"Up to date: {key} {tag}.")
-            return
-        total = sum(receipts[part]["size"] for part in changed)
-        if runtime_pending:
-            total += sum(manifest["assets"][name]["size"]
-                         for name in (transition["payloads"][target], transition["webapp"]))
-        print(f"Update available: {key} -> {tag} ({total:,} bytes).", flush=True)
-        if check:
-            return
-        with tempfile.TemporaryDirectory(prefix=".workshop-stage-", dir=root) as directory:
-            scratch = Path(directory)
-            stage = scratch / "payload"
-            stage.mkdir()
-            seen = set()
-            permitted = {
-                "launcher": LAUNCH_FILES[target].__contains__,
-                "webapp": lambda path: path.startswith(WEBAPP),
-                "skills": lambda path: is_skill_file(path, target) and path in receipts["skills"]["previous"],
-            }
-            for part in changed:
-                name = assets[part]
-                print(f"Downloading {name}", flush=True)
-                archive = scratch / f"{part}.zip"
-                download_asset(origin, name, receipts[part], archive)
-                stage_archive(archive, stage, permitted[part], seen)
-            if "skills" in changed:
-                for name, before in receipts["skills"]["previous"].items():
-                    source = safe_target(stage, name)
-                    if not source.is_file():
-                        raise ValueError(f"The release is missing {name}.")
-                    if file_hash(safe_target(root, name)) not in {before, file_hash(source)}:
-                        raise ValueError(f"Local changes in {name}; update stopped before writing.")
-            required = {"launcher": LAUNCH_FILES[target], "webapp": (f"{WEBAPP}index.html",)}
-            if any(not ((stage if part in changed else root) / path).is_file()
-                   for part, paths in required.items() for path in paths):
-                raise ValueError("The release is missing launcher or Webapp files.")
-            updater = safe_target(stage if "launcher" in changed else root, UPDATER_SCRIPT)
-            replacements = packaged_replacements(root, updater, windows=target == "win32-x64")
-            for name, content in replacements.items():
-                (stage / name).write_bytes(content)
-            next_state = {"release": tag, "target": key, "assets": digests}
-            revision = manifest.get("model_revision") or previous.get("model_revision")
-            if revision:
-                next_state["model_revision"] = revision
-            (stage / STATE).write_text(json.dumps(next_state, indent=2) + "\n", encoding="utf-8")
-            replace_files(root, stage, scratch / "backup")
-        if USAGE_GUIDE in replacements:
-            print("Usage guide updated.")
-        status = "Update ready for" if runtime_pending else "Updated"
-        print(f"{status} {key} to {tag}. User data stays in {root / 'data'}.")
-        if target == "win32-x64":
-            launcher = WINDOWS_STARTER if (root / WINDOWS_STARTER).is_file() else "start_hermes.bat"
+    destination = updater.safe_target(root.parent, root.name + "-updated")
+    stamp = {"source": str(root), "target": key}
+    if check:
+        print(f"{key} can be migrated from the published full base to {release} in {destination}.")
+        return
+    windows = target == "win32-x64"
+    with updater.update_lock(root):
+        if destination.exists():
+            existing = updater.safe_target(root.parent, f"{destination.name}/{MIGRATION}")
+            if updater.read_json(existing) != stamp:
+                raise FileExistsError(f"A different install already occupies {destination}.")
+            print(f"Existing migrated installation: {destination}")
+            updater.update(destination, release)
         else:
-            launcher = "setup.command"
-        print(f"Reopen {root / launcher} to confirm the model and start the Webapp.")
+            with tempfile.TemporaryDirectory(prefix=".workshop-", dir=root.parent) as name:
+                work = Path(name)
+                archive = work / "base.zip"
+                download_base(updater, f"workshop-{role}-{target}-full.zip", archive)
+                installed = extract_base(updater, archive, work, role if windows else f"{role}-mac", windows=windows)
+                archive.unlink()
+                if updater.installed_agent(installed, target) != role:
+                    raise ValueError("The downloaded base identifies a different department.")
+                updater.update(installed, release)
+                updater.finish_runtime_upgrade(installed)
+                migrate_data(updater, root, installed, windows=windows, role=role)
+                (installed / MIGRATION).write_text(json.dumps(stamp, ensure_ascii=False) + "\n", encoding="utf-8")
+                if destination.exists():
+                    raise FileExistsError(f"A different install already occupies {destination}.")
+                installed.rename(destination)
+    starter = destination / ("Start Agent.exe" if windows else "setup.command")
+    print(f"{key} is ready at {destination}. Original data remains at {root}.")
+    print(f"Open {starter} to confirm the model and start the Agent.", flush=True)
+    if launch:
+        try:
+            if windows:
+                os.startfile(starter)
+            else:
+                subprocess.Popen(["/usr/bin/open", str(starter)], stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            print(f"The automatic launch could not open. Start the new Agent using {starter}.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=os.environ.get("HERMES_PORTABLE_ROOT"), type=Path)
-    parser.add_argument("--release", help="approved GitHub release tag; default: latest stable release")
-    parser.add_argument("--check", action="store_true", help="show the matching release without installing it")
+    parser.add_argument("--root", required=True, type=Path, help="folder containing the old launcher")
+    parser.add_argument("--agent", choices=sorted(ROLES), help="department if the old installer has no role marker")
+    parser.add_argument("--release", help="approved release tag; default: latest stable release")
+    parser.add_argument("--check", action="store_true", help="identify the upgrade without installing files")
+    parser.add_argument("--open", action="store_true", help="open the launcher in a newly migrated installation")
     args = parser.parse_args()
-    if not args.root:
-        parser.error("Provide the Workshop install directory as --root.")
     try:
-        update(args.root.resolve(strict=True), args.release, check=args.check)
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
-        parser.exit(1, f"Workshop update failed: {exc}\n")
+        with tempfile.TemporaryDirectory(prefix="workshop-upgrade-") as directory:
+            upgrade(load_updater(Path(directory)), args.root.resolve(strict=True),
+                    agent=args.agent, release=args.release, check=args.check, launch=args.open)
+    except (OSError, HTTPException, ValueError, KeyError, BadZipFile, sqlite3.Error, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"Workshop upgrade failed: {exc}\n")
 
 
 if __name__ == "__main__":
