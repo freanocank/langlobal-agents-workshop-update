@@ -97,18 +97,20 @@ def download_base(updater, name, destination):
         raise ValueError(f"The full base checksum does not match for {name}.")
 
 
-def extract_base(updater, archive, directory, folder, *, windows):
+def extract_base(updater, archive, destination, folder, *, windows):
     seen = set()
     links = []
     with ZipFile(archive) as bundle:
-        if shutil.disk_usage(directory).free < sum(entry.file_size for entry in bundle.infolist()):
+        if shutil.disk_usage(destination).free < sum(entry.file_size for entry in bundle.infolist()):
             raise OSError("The installation disk has insufficient space to unpack the base.")
         for entry in bundle.infolist():
             name = entry.filename.rstrip("/")
             if (name != folder and not name.startswith(folder + "/")) or name.casefold() in seen:
                 raise ValueError(f"Unexpected base member {name!r}.")
             seen.add(name.casefold())
-            path = updater.safe_target(directory, name)
+            if name == folder and entry.is_dir():
+                continue
+            path = updater.safe_target(destination, name[len(folder) + 1:])
             mode = entry.external_attr >> 16
             if entry.is_dir():
                 path.mkdir(parents=True, exist_ok=True)
@@ -128,7 +130,6 @@ def extract_base(updater, archive, directory, folder, *, windows):
         if not (path.parent / link).is_file():
             raise ValueError(f"Missing target of base link {path.name!r}.")
         path.symlink_to(link)
-    return directory / folder
 
 
 def backup_database(source, destination):
@@ -157,13 +158,22 @@ def copy_saved_item(source, destination):
         for child in source.iterdir():
             copy_saved_item(child, destination / child.name)
     elif stat.S_ISREG(info.st_mode) and not destination.exists():
-        if source.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
-            with source.open("rb") as stream:
-                sqlite = stream.read(16) == b"SQLite format 3\x00"
+        descriptor, name = tempfile.mkstemp(prefix=".workshop-copy-", dir=destination.parent)
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            if source.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                with source.open("rb") as stream:
+                    sqlite = stream.read(16) == b"SQLite format 3\x00"
+            else:
+                sqlite = False
             if sqlite:
-                backup_database(source, destination)
-                return
-        shutil.copy2(source, destination)
+                backup_database(source, temporary)
+            else:
+                shutil.copy2(source, temporary)
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def migrate_data(updater, root, installed, *, windows, role):
@@ -251,33 +261,41 @@ def upgrade(updater, root, *, agent=None, release=None, check=False, launch=Fals
 
     destination = updater.safe_target(root.parent, root.name + "-updated")
     stamp = {"source": str(root), "target": key}
+    marker = destination / MIGRATION
     if check:
         print(f"{key} can be migrated from the published full base to {release} in {destination}.")
         return
     windows = target == "win32-x64"
     with updater.update_lock(root):
+        ready = False
         if destination.exists():
-            existing = updater.safe_target(root.parent, f"{destination.name}/{MIGRATION}")
-            if updater.read_json(existing) != stamp:
+            existing = updater.read_json(updater.safe_target(root.parent, f"{destination.name}/{MIGRATION}"))
+            if any(existing.get(name) != value for name, value in stamp.items()):
                 raise FileExistsError(f"A different install already occupies {destination}.")
-            print(f"Existing migrated installation: {destination}")
-            updater.update(destination, release)
+            ready = existing.get("ready", True)
+            print(f"Resuming the installation at {destination}.")
         else:
             with tempfile.TemporaryDirectory(prefix=".workshop-", dir=root.parent) as name:
                 work = Path(name)
                 archive = work / "base.zip"
                 download_base(updater, f"workshop-{role}-{target}-full.zip", archive)
-                installed = extract_base(updater, archive, work, role if windows else f"{role}-mac", windows=windows)
-                archive.unlink()
-                if updater.installed_agent(installed, target) != role:
-                    raise ValueError("The downloaded base identifies a different department.")
-                updater.update(installed, release)
-                updater.finish_runtime_upgrade(installed)
-                migrate_data(updater, root, installed, windows=windows, role=role)
-                (installed / MIGRATION).write_text(json.dumps(stamp, ensure_ascii=False) + "\n", encoding="utf-8")
-                if destination.exists():
-                    raise FileExistsError(f"A different install already occupies {destination}.")
-                installed.rename(destination)
+                destination.mkdir()
+                try:
+                    extract_base(updater, archive, destination, role if windows else f"{role}-mac", windows=windows)
+                    if updater.installed_agent(destination, target) != role:
+                        raise ValueError("The downloaded base identifies a different department.")
+                    marker.write_text(json.dumps({**stamp, "ready": False}, ensure_ascii=False) + "\n", encoding="utf-8")
+                except BaseException:
+                    shutil.rmtree(destination)
+                    raise
+
+        updater.update(destination, release)
+        if not ready:
+            updater.finish_runtime_upgrade(destination)
+            migrate_data(updater, root, destination, windows=windows, role=role)
+            pending = marker.with_suffix(".tmp")
+            pending.write_text(json.dumps({**stamp, "ready": True}, ensure_ascii=False) + "\n", encoding="utf-8")
+            pending.replace(marker)
     starter = destination / ("Start Agent.exe" if windows else "setup.command")
     print(f"{key} is ready at {destination}. Original data remains at {root}.")
     print(f"Open {starter} to confirm the model and start the Agent.", flush=True)
