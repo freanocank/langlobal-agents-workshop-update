@@ -145,6 +145,8 @@ def backup_database(source, destination):
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original:
         with closing(sqlite3.connect(destination)) as copy:
             original.backup(copy, pages=128, progress=progress, sleep=0.05)
+            # Let the new runtime choose its journal mode from its own SQLite version.
+            copy.execute("PRAGMA journal_mode=DELETE")
 
 
 def copy_saved_item(source, destination):
