@@ -23,7 +23,6 @@ from zipfile import BadZipFile, ZipFile
 REPOSITORY = "freanocank/langlobal-agents-workshop-update"
 UPDATER_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/main/workshop_update_runtime.py"
 BASE_RELEASE = "workshop-2026.11.27.1"
-BASE_ORIGIN = f"https://github.com/{REPOSITORY}/releases/download/{BASE_RELEASE}"
 MIGRATION = ".workshop-migrated.json"
 ROLES = {"art", "pm", "resource", "sales"}
 SKIP_DATA = {
@@ -70,8 +69,11 @@ def identify_agent(updater, root, target, specified):
     return role
 
 
-def download_base(updater, name, destination):
-    sums = updater.receive(f"{BASE_ORIGIN}/SHA256SUMS", lambda stream: stream.read(32_768).decode("ascii"))
+def download_base(updater, name, destination, *, release=BASE_RELEASE):
+    if not updater.TAG.fullmatch(release):
+        raise ValueError("Invalid GitHub full base release tag.")
+    origin = f"https://github.com/{REPOSITORY}/releases/download/{release}"
+    sums = updater.receive(f"{origin}/SHA256SUMS", lambda stream: stream.read(32_768).decode("ascii"))
     checksums = dict((filename, digest) for digest, filename in
                      re.findall(r"^([a-f0-9]{64})[ \t]+\*?([^\s]+)$", sums, re.M))
     if name not in checksums:
@@ -92,7 +94,7 @@ def download_base(updater, name, destination):
                     milestone += 100 * 1024 * 1024
 
     print(f"Downloading the published full base {name}...", flush=True)
-    updater.receive(f"{BASE_ORIGIN}/{name}", save)
+    updater.receive(f"{origin}/{name}", save)
     if updater.file_hash(destination) != checksums[name]:
         raise ValueError(f"The full base checksum does not match for {name}.")
 
@@ -280,7 +282,8 @@ def upgrade(updater, root, *, agent=None, release=None, check=False, launch=Fals
             with tempfile.TemporaryDirectory(prefix=".workshop-", dir=root.parent) as name:
                 work = Path(name)
                 archive = work / "base.zip"
-                download_base(updater, f"workshop-{role}-{target}-full.zip", archive)
+                base_release = manifest.get("full_base_releases", {}).get(key, BASE_RELEASE)
+                download_base(updater, f"workshop-{role}-{target}-full.zip", archive, release=base_release)
                 destination.mkdir()
                 try:
                     extract_base(updater, archive, destination, role if windows else f"{role}-mac", windows=windows)
